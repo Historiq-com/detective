@@ -25,10 +25,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system -r requirements.txt
 
 # SAM3 weights baked into the image (large but stable layer)
-COPY sam3 /app/sam3
+COPY sam3/config.json sam3/model.safetensors sam3/processor_config.json sam3/special_tokens_map.json sam3/tokenizer.json sam3/tokenizer_config.json sam3/vocab.json sam3/merges.txt sam3/LICENSE /app/sam3/
 
 # Copy application code (changes most frequently, smallest layer)
 COPY app.py /app/app.py
+COPY sam_inference.py /app/sam_inference.py
+COPY model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py /app/
 
 EXPOSE 8080
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080"]

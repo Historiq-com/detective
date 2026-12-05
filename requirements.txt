@@ -8,8 +8,8 @@ torchvision==0.20.1
 numpy==1.26.4
 pillow==10.3.0
 
-# SAM3 support is currently only on transformers main
-transformers @ git+https://github.com/huggingface/transformers.git
+# Pinned SAM3 API with get_vision_features / vision_embeds support.
+transformers==5.0.0
 huggingface-hub>=0.24.0
 
 google-genai>=0.6.0

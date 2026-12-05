@@ -1,5 +1,11 @@
 # app.py
 import os, io, json, base64, logging, threading
+import asyncio
+import time
+from sam_inference import infer_prompts
+from segment_contract import Item, parse_single_category, parse_categories
+from model_artifacts import load_manifest, ensure_artifacts
+from mask_transfer import ENCODING as PACKED_MASK_ENCODING, pack_mask
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Iterable
@@ -18,6 +24,8 @@ from google.cloud import storage
 # --- Meta SAM 3 (detection + segmentation) ---
 from transformers import Sam3Model, Sam3Processor
 
+logger = logging.getLogger("uvicorn.error")
+
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SAM3_DTYPE = torch.float16 if torch.cuda.is_available() else torch.float32
 
@@ -31,15 +39,13 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
 SAM3_LOCAL_PATH = os.getenv("SAM3_LOCAL_PATH", "/app/sam3")
 SAM3_LOCAL_FALLBACK = "/Users/dserrentino/sam3"
 SAM3_GCS_URI = os.getenv("SAM3_GCS_URI", "gs://historiq-sam3")
+SAM3_ARTIFACT_MANIFEST = os.getenv("SAM3_ARTIFACT_MANIFEST", str(Path(__file__).with_name("model-artifacts.json")))
 SAM3_SCORE_THRESH = float(os.getenv("SAM3_SCORE_THRESH", "0.5"))
 SAM3_MASK_THRESH = float(os.getenv("SAM3_MASK_THRESH", "0.5"))
 MAX_SEGMENT_OBJECTS = int(os.getenv("MAX_SEGMENT_OBJECTS", "128"))
 MAX_IMAGE_BYTES = 50 * 1024 * 1024  # 50MB
-
-@dataclass
-class Item:
-    name: str
-    context: str = ""  # optional
+SAM3_REUSE_IMAGE_EMBEDDINGS = os.getenv("SAM3_REUSE_IMAGE_EMBEDDINGS", "false").lower() == "true"
+_gpu_inference_lock = threading.Lock()
 
 @dataclass
 class Instance:
@@ -71,28 +77,17 @@ def _parse_gs_uri(uri: str) -> Tuple[str, str]:
     return bucket, prefix.rstrip("/")
 
 def _download_gcs_directory(uri: str, dest_dir: Path) -> None:
-    """Mirror a small directory of blobs from GCS into dest_dir.
-    This is just getting the model weights from GCS into the container 
-    so we're not downloading the entire model from huggingface live every time."""
+    """Download only the pinned HF artifacts, with atomic integrity checks."""
     bucket_name, prefix = _parse_gs_uri(uri)
     client = storage.Client()
     bucket = client.bucket(bucket_name)
-    blobs = bucket.list_blobs(prefix=prefix)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-
-    found_any = False
-    for blob in blobs:
-        if not blob.name or blob.name.endswith("/"):
-            continue
-        found_any = True
-        rel = blob.name[len(prefix):].lstrip("/") if prefix else blob.name
-        out_path = dest_dir / rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        logging.info(f"[SAM3] Downloading gs://{bucket_name}/{blob.name} -> {out_path}")
-        blob.download_to_filename(str(out_path))
-
-    if not found_any:
-        raise FileNotFoundError(f"No blobs found under {uri}")
+    def fetch(name, target):
+        key = f"{prefix}/{name}" if prefix else name
+        blob = bucket.blob(key)
+        blob.reload(timeout=30)
+        blob.download_to_filename(target, if_generation_match=blob.generation, timeout=300)
+    count = ensure_artifacts(dest_dir, load_manifest(SAM3_ARTIFACT_MANIFEST), fetch=fetch)
+    logger.info("SAM_PERF stage=artifact_download bytes=%d", count)
 
 def _ensure_sam3_weights() -> Path:
     """Return a path with SAM3 weights, downloading from GCS if needed."""
@@ -102,8 +97,8 @@ def _ensure_sam3_weights() -> Path:
     ]
     for cand in candidates:
         if cand.exists() and (cand / "model.safetensors").exists():
-            return cand
-        if cand.exists() and (cand / "sam3.pt").exists():
+            # A partial local directory must not bypass the required-file checks.
+            ensure_artifacts(cand, load_manifest(SAM3_ARTIFACT_MANIFEST))
             return cand
 
     dest = Path(SAM3_LOCAL_PATH)
@@ -122,8 +117,10 @@ def _load_sam3_if_needed():
             return
         
         try:
+            started = time.perf_counter()
             sam3_path = _ensure_sam3_weights()
-            logging.info(f"[SAM3] Loading model from {sam3_path} on {DEVICE} (dtype={SAM3_DTYPE})")
+            artifacts_seconds = time.perf_counter() - started
+            logger.info(f"[SAM3] Loading model from {sam3_path} on {DEVICE} (dtype={SAM3_DTYPE})")
             
             # Load model to CPU first
             model = Sam3Model.from_pretrained(
@@ -142,7 +139,10 @@ def _load_sam3_if_needed():
             app.state.sam3_model = model
             app.state.sam3_processor = Sam3Processor.from_pretrained(str(sam3_path))
             app.state.sam3_path = str(sam3_path)
-            logging.info(f"[SAM3] Model loaded successfully on {DEVICE}")
+            app.state.sam3_ready = True
+            logger.info("SAM_PERF stage=model_load artifact_seconds=%.3f total_seconds=%.3f",
+                         artifacts_seconds, time.perf_counter() - started)
+            logger.info(f"[SAM3] Model loaded successfully on {DEVICE}")
         except Exception as e:
             logging.error(f"[SAM3] Failed to load model: {e}")
             raise RuntimeError(f"Failed to load SAM3 model: {e}") from e
@@ -161,11 +161,19 @@ def _load_models():
     app.state.sam3_model = None
     app.state.sam3_processor = None
     app.state.sam3_path = None
+    app.state.sam3_ready = False
     app.state._sam3_lock = threading.Lock()
 
 @app.get("/healthz")
 def healthz():
     return PlainTextResponse("ok", 200)
+
+
+@app.get("/readyz")
+def readyz():
+    """Inference readiness; liveness remains cheap and never starts a GPU."""
+    ready = bool(getattr(app.state, "sam3_ready", False))
+    return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
 
 # ---------------- Step 1: Gemini subjects/objects (SAM3-ready phrases) ----------------
 def step1_gemini_subjects_objects(img_bytes: bytes, mime: str) -> Dict[str, List[Item]]:
@@ -279,41 +287,29 @@ def _sam3_segment(
     *,
     score_threshold: float = SAM3_SCORE_THRESH,
     mask_threshold: float = SAM3_MASK_THRESH,
+    reuse_image_embeddings: Optional[bool] = None,
 ) -> List[List[Instance]]:
     """
     For each item, run SAM3 with a text prompt and return a list of instances.
     """
+    if not items:
+        return []
     _load_sam3_if_needed()
     proc: Sam3Processor = app.state.sam3_processor
     model: Sam3Model = app.state.sam3_model
 
     all_results: List[List[Instance]] = []
-    for it in items:
-        prompt = it.name.strip()
-        batch = proc(images=image, text=prompt, return_tensors="pt")
-        
-        # Explicitly move all batch tensors to the correct device and dtype
-        for key in batch.keys():
-            if isinstance(batch[key], torch.Tensor):
-                if batch[key].is_floating_point():
-                    batch[key] = batch[key].to(device=DEVICE, dtype=SAM3_DTYPE)
-                else:
-                    batch[key] = batch[key].to(device=DEVICE)
-
-        with torch.inference_mode():
-            outputs = model(**batch)
-
-        # Safely get original_sizes
-        original_sizes = batch.get("original_sizes")
-        if original_sizes is None:
-            # Fallback to image size if not in batch
-            original_sizes = torch.tensor([[image.height, image.width]])
-        
+    started = time.perf_counter()
+    reuse = SAM3_REUSE_IMAGE_EMBEDDINGS if reuse_image_embeddings is None else reuse_image_embeddings
+    predictions = infer_prompts(image, [it.name.strip() for it in items], processor=proc, model=model,
+        move=lambda batch: _move_to_device(dict(batch), DEVICE, SAM3_DTYPE),
+        inference_mode=torch.inference_mode, reuse=reuse)
+    for outputs, original_sizes in predictions:
         processed = proc.post_process_instance_segmentation(
             outputs,
             threshold=score_threshold,
             mask_threshold=mask_threshold,
-            target_sizes=original_sizes.tolist(),
+            target_sizes=original_sizes,
         )[0]
 
         masks = processed.get("masks")
@@ -357,31 +353,44 @@ def _sam3_segment(
                 mask=mask_arr
             ))
         all_results.append(instances)
+    logger.info("SAM3 inference prompts=%s reuse_image_embeddings=%s elapsed_seconds=%.3f",
+                 len(items), reuse, time.perf_counter() - started)
     return all_results
 
 
-def _instance_to_payload(inst: Instance) -> Dict:
+def _segment_serialized(image, items, **kwargs):
+    # Offloading must not increase simultaneous GPU inference in this process.
+    with _gpu_inference_lock:
+        return _sam3_segment(image, items, **kwargs)
+
+
+def _instance_to_payload(inst: Instance, *, mask_encoding="png") -> Dict:
     mask_b64 = None
     area = None
     if inst.mask is not None:
-        mask_b64 = mask_to_png_b64(inst.mask)
+        if mask_encoding == "png":
+            mask_b64 = mask_to_png_b64(inst.mask)
         area = int(np.sum(inst.mask))
-    return {
+    result = {
         "score": inst.score,
         "bbox": [int(round(v)) for v in inst.bbox],
         "mask_png_base64": mask_b64,
         "mask_area": area,
     }
+    if mask_encoding == PACKED_MASK_ENCODING and inst.mask is not None:
+        result.pop("mask_png_base64")
+        result.update(pack_mask(inst.mask))
+    return result
 
 
 def _pack_labeled_instances(
-    items: List[Item], instances: List[List[Instance]], *, include_context: bool
+    items: List[Item], instances: List[List[Instance]], *, include_context: bool, mask_encoding="png"
 ) -> List[Dict]:
     out: List[Dict] = []
     for it, inst_list in zip(items, instances):
         row: Dict = {
             "name": it.name,
-            "instances": [_instance_to_payload(inst) for inst in inst_list],
+            "instances": [_instance_to_payload(inst, mask_encoding=mask_encoding) for inst in inst_list],
         }
         if include_context:
             row["context"] = it.context
@@ -389,54 +398,14 @@ def _pack_labeled_instances(
     return out
 
 
-def _parse_optional_threshold(key: str, data: Dict) -> Optional[float]:
-    if key not in data:
-        return None
-    v = data[key]
-    if not isinstance(v, (int, float)):
-        raise ValueError(f"{key} must be a number")
-    f = float(v)
-    if not (0.0 <= f <= 1.0):
-        raise ValueError(f"{key} must be between 0 and 1 inclusive")
-    return f
+def _parse_segment_payload_json(raw):
+    return parse_single_category(raw, max_prompts=MAX_SEGMENT_OBJECTS,
+        default_score=SAM3_SCORE_THRESH, default_mask=SAM3_MASK_THRESH)
 
 
-def _parse_segment_payload_json(raw: str) -> Tuple[List[Item], float, float]:
-    """Parse multipart JSON for /segment: objects array plus optional SAM post-process thresholds."""
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Invalid JSON: {e}") from e
-    if not isinstance(data, dict):
-        raise ValueError("JSON must be an object with an 'objects' array")
-    objs = data.get("objects")
-    if objs is None:
-        raise ValueError("Missing required key 'objects' (array of SAM text prompts)")
-    if not isinstance(objs, list):
-        raise ValueError("'objects' must be an array")
-    if len(objs) > MAX_SEGMENT_OBJECTS:
-        raise ValueError(
-            f"Too many prompts ({len(objs)}); max is {MAX_SEGMENT_OBJECTS}. "
-            "Split into multiple requests or set MAX_SEGMENT_OBJECTS."
-        )
-
-    score_override = _parse_optional_threshold("score_threshold", data)
-    mask_override = _parse_optional_threshold("mask_threshold", data)
-    score_threshold = score_override if score_override is not None else SAM3_SCORE_THRESH
-    mask_threshold = mask_override if mask_override is not None else SAM3_MASK_THRESH
-
-    items: List[Item] = []
-    for i, o in enumerate(objs):
-        if isinstance(o, str):
-            name = " ".join(o.split()).strip()
-        elif isinstance(o, dict):
-            name = " ".join((o.get("name") or "").split()).strip()
-        else:
-            raise ValueError(f"objects[{i}] must be a string or an object with 'name'")
-        if not name:
-            raise ValueError(f"objects[{i}] has an empty prompt")
-        items.append(Item(name=name, context=""))
-    return items, score_threshold, mask_threshold
+def _parse_segment_categories(raw):
+    return parse_categories(raw, max_prompts=MAX_SEGMENT_OBJECTS,
+        default_score=SAM3_SCORE_THRESH, default_mask=SAM3_MASK_THRESH)
 
 
 # ---------------- API ----------------
@@ -463,14 +432,15 @@ async def predict(image: UploadFile = File(...)):
             )
 
         # 1) Gemini → labels (+ optional context)
-        lists = step1_gemini_subjects_objects(img_bytes, mime)
+        lists = await asyncio.to_thread(step1_gemini_subjects_objects, img_bytes, mime)
         subjects: List[Item] = lists["subjects"]
         objects:  List[Item] = lists["objects"]
 
         # 2) SAM 3 → detection + segmentation for each label (multi-instance aware)
         # Skip SAM3 if no items detected
-        subj_instances = _sam3_segment(pil, subjects) if subjects else []
-        obj_instances  = _sam3_segment(pil, objects) if objects else []
+        all_instances = await asyncio.to_thread(_segment_serialized, pil, subjects + objects) if subjects or objects else []
+        subj_instances = all_instances[:len(subjects)]
+        obj_instances = all_instances[len(subjects):]
 
         resp = {
             "image_size": {"width": pil.width, "height": pil.height},
@@ -513,7 +483,11 @@ async def segment(
     """
     try:
         try:
-            items, score_threshold, mask_threshold = _parse_segment_payload_json(payload)
+            subjects, objects, score_threshold, mask_threshold = _parse_segment_categories(payload)
+            items = subjects + objects
+            mask_encoding = json.loads(payload).get("mask_encoding", "png")
+            if mask_encoding not in {"png", PACKED_MASK_ENCODING}:
+                raise ValueError("Unsupported mask transfer encoding")
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
 
@@ -533,7 +507,8 @@ async def segment(
             )
 
         instances_per_prompt = (
-            _sam3_segment(
+            await asyncio.to_thread(
+                _segment_serialized,
                 pil,
                 items,
                 score_threshold=score_threshold,
@@ -542,7 +517,9 @@ async def segment(
             if items
             else []
         )
+        packing_started = time.perf_counter()
         resp = {
+            "mask_encoding": mask_encoding,
             "image_size": {"width": pil.width, "height": pil.height},
             "sam3": {
                 "model_path": app.state.sam3_path,
@@ -550,11 +527,13 @@ async def segment(
                 "mask_threshold": mask_threshold,
                 "device": DEVICE,
             },
-            "objects": _pack_labeled_instances(
-                items, instances_per_prompt, include_context=False
-            ),
+            "subjects": _pack_labeled_instances(subjects, instances_per_prompt[:len(subjects)], include_context=False, mask_encoding=mask_encoding),
+            "objects": _pack_labeled_instances(objects, instances_per_prompt[len(subjects):], include_context=False, mask_encoding=mask_encoding),
         }
-        logging.info(
+        logger.info("SAM_PERF stage=mask_pack encoding=%s masks=%d elapsed_seconds=%.3f",
+                    mask_encoding, sum(len(instances) for instances in instances_per_prompt),
+                    time.perf_counter() - packing_started)
+        logger.info(
             "[segment] %d prompt(s), image %dx%d, score_threshold=%s, mask_threshold=%s",
             len(items),
             pil.width,

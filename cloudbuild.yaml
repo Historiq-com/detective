@@ -5,7 +5,13 @@ steps:
     args:
       - "-c"
       - |
-        mkdir -p /workspace/sam3 && gsutil -m rsync -r gs://historiq-sam3 /workspace/sam3
+        python3 - <<'PYCODE'
+        import subprocess
+        from model_artifacts import load_manifest, ensure_artifacts
+        def fetch(name, path):
+            subprocess.run(['gcloud', 'storage', 'cp', 'gs://historiq-sam3/' + name, path], check=True)
+        ensure_artifacts('/workspace/sam3', load_manifest('model-artifacts.json'), fetch=fetch)
+        PYCODE
 
   # Build the container image with cache
   - name: 'gcr.io/cloud-builders/docker'

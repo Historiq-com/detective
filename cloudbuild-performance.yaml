@@ -1,0 +1,16 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        mkdir -p /workspace/perf-layer/app
+        cp app.py sam_inference.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py performance_server.py /workspace/perf-layer/app/
+        tar -C /workspace/perf-layer -cf /workspace/perf-layer.tar app
+  - name: gcr.io/go-containerregistry/crane:debug
+    args: [append, --base, '${_BASE_IMAGE}', --new_layer, /workspace/perf-layer.tar, --new_tag, '${_IMAGE}']
+options:
+  logging: CLOUD_LOGGING_ONLY
+substitutions:
+  _BASE_IMAGE: us-docker.pkg.dev/vlgo-site-567f8/docker/detective-seg@sha256:e9ac8a3f7bcf4b053826ed032a0439bf089749a03d917bc23a90d24def29d2e8
+  _IMAGE: us-docker.pkg.dev/vlgo-site-567f8/docker/detective-performance:20261205
