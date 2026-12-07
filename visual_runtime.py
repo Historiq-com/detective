@@ -76,6 +76,8 @@ class VisualRuntime:
             messages = [dict(role='system', content=prompt), dict(role='user', content=[image,
                 dict(type='text', text='Analyze visible image evidence only.')])]
         else:
+            # Crop-only v8 deliberately uses task text beside the image.
+            # Preserve the measured system-message format of historical v3-v7.
             messages = [dict(role='user', content=[dict(type='text', text=prompt), image])]
         began = time.perf_counter()
         response = self.post('/v1/chat/completions', json=dict(model=self.model, messages=messages,

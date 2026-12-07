@@ -134,3 +134,17 @@ def test_simple_crop_keeps_compact_system_template_and_token_limit(runtime, vers
     assert request['messages'][0]=={'role':'system','content':'simple crop'}
     assert request['max_tokens']==256
     assert request['chat_template_kwargs']=={'enable_thinking':False}
+
+
+def test_crop_user_message_keeps_task_beside_image_and_preserves_inference_profile(runtime):
+    payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='identify physical item',
+        schema={'type':'object'},max_tokens=256,prompt_version='auto-visual-v8')
+    runtime.infer((b'image','image/jpeg',payload))
+    request=runtime.session.post.call_args.kwargs['json']
+    assert len(request['messages'])==1 and request['messages'][0]['role']=='user'
+    content=request['messages'][0]['content']
+    assert content[0]=={'type':'text','text':'identify physical item'}
+    assert content[1]['type']=='image_url'
+    assert request['max_tokens']==256 and request['temperature']==.7
+    assert request['presence_penalty']==1.5 and request['chat_template_kwargs']=={'enable_thinking':False}
+    assert request['response_format']['json_schema']['schema']==payload['schema']
