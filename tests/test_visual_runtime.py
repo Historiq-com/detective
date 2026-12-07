@@ -125,9 +125,10 @@ def test_carrier_first_candidate_keeps_compact_template_without_changing_limits(
     assert request['max_tokens']==2048 and request['presence_penalty']==1.5
 
 
-def test_simple_crop_keeps_compact_system_template_and_token_limit(runtime):
+@pytest.mark.parametrize('version', ['auto-visual-v6', 'auto-visual-v7'])
+def test_simple_crop_keeps_compact_system_template_and_token_limit(runtime, version):
     payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='simple crop',
-        schema={'type':'object'},max_tokens=256,prompt_version='auto-visual-v6')
+        schema={'type':'object'},max_tokens=256,prompt_version=version)
     runtime.infer((b'image','image/png',payload))
     request=runtime.session.post.call_args.kwargs['json']
     assert request['messages'][0]=={'role':'system','content':'simple crop'}
