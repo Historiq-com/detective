@@ -4,6 +4,7 @@ import base64
 import gc
 import json
 import os
+from pathlib import Path
 import time
 from urllib.parse import urlsplit
 import requests
@@ -37,6 +38,13 @@ class VisualRuntime:
                 raise ValueError('Shared visual runtime requires a pinned revision and explicit validation gate')
 
     def post(self, path, **kwargs):
+        marker = os.getenv('VISUAL_ENGINE_READY_FILE')
+        if marker:
+            deadline = time.monotonic() + 600
+            while not Path(marker).is_file():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Visual engine startup deadline exceeded')
+                time.sleep(.2)
         # Control requests use the owner's session; each concurrent inference
         # request owns its client so mutable Session state is never shared.
         sender = self.session.post if self.injected_session or path != '/v1/chat/completions' else requests.post

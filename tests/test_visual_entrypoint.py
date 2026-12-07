@@ -41,3 +41,48 @@ def test_compact_turn_profile_reuses_constrained_whitespace_and_prefix_configura
     assert args[args.index('--gpu-memory-utilization')+1]=='0.65'
     import json
     assert json.loads(args[args.index('--structured-outputs-config')+1])=={'backend':'xgrammar','disable_any_whitespace':True}
+
+
+def test_public_liveness_starts_before_engine_readiness_and_marker_follows_sleep(monkeypatch, tmp_path):
+    revision = 'c' * 40
+    (tmp_path / 'REVISION').write_text(revision)
+    marker = tmp_path / 'ready'
+    marker.touch()  # A prior process's marker must not admit new requests.
+    for key, value in dict(VISUAL_SHARED_ENABLED='true', VISUAL_SHARED_VALIDATED='true',
+        VISUAL_MODEL_REVISION=revision, VISUAL_MODEL_PATH=str(tmp_path),
+        VISUAL_ENGINE_READY_FILE=str(marker)).items():
+        monkeypatch.setenv(key, value)
+    events = []
+    class Child:
+        returncode = 0
+        def poll(self): return None
+        def terminate(self): events.append('terminate')
+        def wait(self, **kwargs): pass
+    def launch(command, **kwargs):
+        assert not marker.exists()
+        events.append('engine' if '--model' in command else 'service')
+        if events[-1] == 'service':
+            assert kwargs['env']['VISUAL_ENGINE_READY_FILE'] == str(marker)
+            assert 'VLLM_SERVER_DEV_MODE' not in kwargs['env']
+        return Child()
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+    def urlopen(request, **kwargs):
+        assert events[:2] == ['engine', 'service']
+        assert not marker.exists()
+        events.append('sleep' if not isinstance(request, str) else 'health')
+        return Response()
+    class Finished(Exception): pass
+    def sleep(_):
+        assert marker.exists()
+        assert events[:4] == ['engine', 'service', 'health', 'sleep']
+        raise Finished()
+    monkeypatch.delenv('VLLM_SERVER_DEV_MODE', raising=False)
+    monkeypatch.setattr(visual_entrypoint.subprocess, 'Popen', launch)
+    monkeypatch.setattr(visual_entrypoint.urllib.request, 'urlopen', urlopen)
+    monkeypatch.setattr(visual_entrypoint.signal, 'signal', lambda *_: None)
+    monkeypatch.setattr(visual_entrypoint.time, 'sleep', sleep)
+    with pytest.raises(Finished): visual_entrypoint.main()
+    assert not marker.exists()
+    assert events[-2:] == ['terminate', 'terminate']

@@ -17,6 +17,8 @@ def main():
     model_path=Path(os.getenv('VISUAL_MODEL_PATH','/opt/models/qwen'))
     if (model_path/'REVISION').read_text().strip()!=revision:
         raise SystemExit('Baked visual weights do not match requested revision')
+    ready_file = Path(os.getenv('VISUAL_ENGINE_READY_FILE', '/tmp/visual-engine-ready'))
+    ready_file.unlink(missing_ok=True)
     compact = os.getenv('VISUAL_PROFILE', 'legacy-v1') == 'compact-batched-v1'
     sequence_count = int(os.getenv('VISUAL_MAX_BATCH_SIZE', '8'))
     if not 1 <= sequence_count <= 32: raise ValueError('Invalid visual batch limit')
@@ -37,21 +39,28 @@ def main():
             if child.poll() is None:child.terminate()
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     try:
+        # Bind the public port while the private engine compiles. Cloud Run's
+        # startup probe cannot wait for the measured five-minute cold start.
+        # Inference waits for the marker below; liveness never wakes a model.
+        service=subprocess.Popen(['/opt/sam/bin/python','-m','uvicorn','app:app','--host','0.0.0.0',
+                                  '--port',os.getenv('PORT','8080'),'--workers','1'],
+            env={**os.environ, 'VISUAL_ENGINE_READY_FILE': str(ready_file)})
+        children.append(service)
         deadline=time.monotonic()+600
         while time.monotonic()<deadline:
-            if engine.poll() is not None:raise RuntimeError('Visual engine exited during startup')
+            if any(child.poll() is not None for child in children):
+                raise RuntimeError('Visual child exited during startup')
             try:
                 with urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2):break
             except OSError:time.sleep(.5)
         else:raise RuntimeError('Visual engine startup deadline exceeded')
         request=urllib.request.Request('http://127.0.0.1:8000/sleep?level=1',method='POST')
         with urllib.request.urlopen(request,timeout=180):pass
-        service=subprocess.Popen(['/opt/sam/bin/python','-m','uvicorn','app:app','--host','0.0.0.0',
-                                  '--port',os.getenv('PORT','8080'),'--workers','1'])
-        children.append(service)
+        ready_file.touch()
         while all(child.poll() is None for child in children):time.sleep(.5)
         return next((child.returncode for child in children if child.returncode),0)
     finally:
+        ready_file.unlink(missing_ok=True)
         stop()
         for child in children:
             try:child.wait(timeout=20)

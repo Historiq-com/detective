@@ -176,6 +176,13 @@ def readyz():
     ready = bool(getattr(app.state, "sam3_ready", False))
     return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
 
+
+@app.get('/visual-readyz')
+def visual_readyz():
+    marker = os.getenv('VISUAL_ENGINE_READY_FILE')
+    ready = _visual_runtime.enabled and bool(marker) and Path(marker).is_file()
+    return JSONResponse({'ready': ready}, status_code=200 if ready else 503)
+
 # ---------------- Step 1: Gemini subjects/objects (SAM3-ready phrases) ----------------
 def step1_gemini_subjects_objects(img_bytes: bytes, mime: str) -> Dict[str, List[Item]]:
     # Minimal schema with optional context; phrases constrained for SAM3 text prompts

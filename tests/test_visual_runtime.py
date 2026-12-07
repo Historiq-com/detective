@@ -53,6 +53,18 @@ def test_gate_and_local_companion_required(monkeypatch):
     with pytest.raises(ValueError):VisualRuntime()
 
 
+def test_inference_waits_for_supervised_engine_without_sending_early_control(runtime, monkeypatch, tmp_path):
+    marker = tmp_path / 'ready'
+    monkeypatch.setenv('VISUAL_ENGINE_READY_FILE', str(marker))
+    def startup_tick(_):
+        runtime.session.post.assert_not_called()
+        marker.touch()
+    monkeypatch.setattr('visual_runtime.time.sleep', startup_tick)
+    runtime.sam_turn()
+    assert runtime.phase == 'sam'
+    assert runtime.session.post.call_count == 1
+
+
 def test_bounded_turn_runs_native_requests_concurrently_and_drains_before_sleep(runtime):
     import threading
     barrier=threading.Barrier(3); events=[]; lock=threading.Lock()

@@ -91,3 +91,12 @@ this compact batched revision still needs exact-container confirmation, semantic
 review, SAM parity, sustained economics and live scheduling traces. Release flags
 remain disabled by default. An isolated paid benchmark is not a deployed service
 or production rollout. Legacy single-request contracts remain supported.
+
+The shared visual entrypoint starts HTTP liveness while the private vLLM engine
+warms. A supervisor-owned `VISUAL_ENGINE_READY_FILE` is created only after engine
+health and the initial sleep acknowledgement; all model control calls wait for
+it. The marker is removed on startup and shutdown. `/visual-readyz` checks this
+marker without inference; `/readyz` continues to describe lazy SAM readiness.
+Cloud Run should use a TCP startup probe and callers should verify visual
+readiness before exposing an interactive test session. Companion controls stay
+on loopback and every GPU request still uses the same physical lock.
