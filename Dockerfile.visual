@@ -13,5 +13,5 @@ COPY requirements.txt /app/requirements.txt
 RUN python3 -m pip install --no-cache-dir uv==0.9.17 && uv venv /opt/sam && uv pip install --python /opt/sam/bin/python -r requirements.txt
 RUN python3 -c 'import os,re; from huggingface_hub import snapshot_download; r=os.environ["VISUAL_MODEL_REVISION"]; assert re.fullmatch("[0-9a-f]{40}",r); snapshot_download("Qwen/Qwen3.5-2B",revision=r,local_dir="/opt/models/qwen",ignore_patterns=["*.md","*.png","*.jpg"]); open("/opt/models/qwen/REVISION","w").write(r)'
 COPY sam3/ /app/sam3/
-COPY app.py sam_inference.py visual_runtime.py visual_entrypoint.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py /app/
+COPY app.py sam_inference.py sam_residency.py visual_runtime.py visual_entrypoint.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py /app/
 CMD ["python3", "/app/visual_entrypoint.py"]

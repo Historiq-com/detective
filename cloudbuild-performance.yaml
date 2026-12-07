@@ -5,7 +5,7 @@ steps:
       - -ceu
       - |
         mkdir -p /workspace/perf-layer/app
-        cp app.py sam_inference.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py performance_server.py /workspace/perf-layer/app/
+        cp app.py visual_runtime.py sam_residency.py sam_inference.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py performance_server.py /workspace/perf-layer/app/
         tar -C /workspace/perf-layer -cf /workspace/perf-layer.tar app
   - name: gcr.io/go-containerregistry/crane:debug
     args: [append, --base, '${_BASE_IMAGE}', --new_layer, /workspace/perf-layer.tar, --new_tag, '${_IMAGE}']

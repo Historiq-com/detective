@@ -4,6 +4,7 @@ import asyncio
 import time
 from sam_inference import infer_prompts
 from visual_runtime import VisualRuntime
+import sam_residency
 from segment_contract import Item, parse_single_category, parse_categories
 from model_artifacts import load_manifest, ensure_artifacts
 from mask_transfer import ENCODING as PACKED_MASK_ENCODING, pack_mask
@@ -112,10 +113,8 @@ def _ensure_sam3_weights() -> Path:
 
 def _load_sam3_if_needed():
     """Lazy-load SAM3 once, thread-safe."""
-    if app.state.sam3_model is not None and app.state.sam3_processor is not None:
-        return
     with app.state._sam3_lock:
-        if app.state.sam3_model is not None and app.state.sam3_processor is not None:
+        if sam_residency.restore(app.state, device=DEVICE, dtype=SAM3_DTYPE):
             return
         
         try:
@@ -562,9 +561,7 @@ async def segment(
 
 def _unload_sam_for_visual():
     # Caller owns the one physical GPU lock; legacy /predict and /segment use it.
-    app.state.sam3_model = None
-    app.state.sam3_processor = None
-    app.state.sam3_ready = False
+    sam_residency.park(app.state)
     import gc
     gc.collect()
     if torch.cuda.is_available():
