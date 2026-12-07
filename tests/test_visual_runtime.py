@@ -51,3 +51,44 @@ def test_gate_and_local_companion_required(monkeypatch):
     monkeypatch.setenv('VISUAL_SHARED_VALIDATED','true');monkeypatch.setenv('VISUAL_MODEL_REVISION','pin')
     monkeypatch.setenv('VISUAL_VLLM_URL','https://other-host.example')
     with pytest.raises(ValueError):VisualRuntime()
+
+
+def test_bounded_turn_runs_native_requests_concurrently_and_drains_before_sleep(runtime):
+    import threading
+    barrier=threading.Barrier(3); events=[]; lock=threading.Lock()
+    payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='image',schema={},max_tokens=2048,
+                 prompt_version='auto-visual-v3')
+    def post(path,**kwargs):
+        if path=='/v1/chat/completions':
+            assert kwargs['json']['messages'][0]['role']=='system'
+            barrier.wait(timeout=3)
+            with lock:events.append('inferred')
+            return runtime.session.post()
+        if path=='/sleep':assert events.count('inferred')==3
+        events.append(path);return runtime.session.post()
+    runtime.post=post
+    out=runtime.analyze_batch([(b'image','image/png',payload)]*3,unload_sam=lambda:events.append('park'))
+    assert all(row['ok'] for row in out['results'])
+    assert events==['park','/wake_up','inferred','inferred','inferred','/sleep']
+    assert runtime.phase=='sam'
+    assert set(out['phase_timings'])=={'park_sam_seconds','wake_seconds','sleep_seconds'}
+
+
+def test_partial_batch_failure_retains_usage_and_successful_siblings(runtime):
+    from visual_runtime import VisualOutputError
+    calls=[]
+    def infer(item):
+        calls.append(item[0])
+        if item[0]==b'bad':raise VisualOutputError('incomplete_output',usage={'completion_tokens':2048,'private':'hidden'},finish_reason='length')
+        return {'raw':{'objects':[]}}
+    runtime.infer=infer
+    payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='image',schema={})
+    result=runtime.analyze_batch([(b'good','image/png',payload),(b'bad','image/png',payload)],unload_sam=lambda:None)
+    assert result['results'][0]['ok']
+    assert result['results'][1]==dict(ok=False,code='incomplete_output',retryable=False,usage={'completion_tokens':2048},finish_reason='length')
+    assert runtime.phase=='sam' and len(calls)==2
+
+
+def test_invalid_batch_never_wakes_gpu(runtime):
+    with pytest.raises(ValueError):runtime.analyze_batch([],unload_sam=lambda:pytest.fail('GPU touched'))
+    runtime.session.post.assert_not_called()

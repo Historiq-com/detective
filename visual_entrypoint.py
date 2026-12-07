@@ -17,12 +17,17 @@ def main():
     model_path=Path(os.getenv('VISUAL_MODEL_PATH','/opt/models/qwen'))
     if (model_path/'REVISION').read_text().strip()!=revision:
         raise SystemExit('Baked visual weights do not match requested revision')
+    compact = os.getenv('VISUAL_PROFILE', 'legacy-v1') == 'compact-batched-v1'
+    sequence_count = int(os.getenv('VISUAL_MAX_BATCH_SIZE', '8'))
+    if not 1 <= sequence_count <= 32: raise ValueError('Invalid visual batch limit')
     engine=subprocess.Popen([sys.executable,'-m','vllm.entrypoints.openai.api_server',
         '--host','127.0.0.1','--port','8000','--model',os.getenv('VISUAL_MODEL_PATH','/opt/models/qwen'),
         '--served-model-name',os.getenv('VISUAL_MODEL_ID','Qwen/Qwen3.5-2B'),
-        '--dtype','bfloat16','--max-model-len','8192','--max-num-seqs','8',
+        '--dtype','bfloat16','--max-model-len','8192','--max-num-seqs',str(sequence_count),
         '--max-num-batched-tokens','8192','--gpu-memory-utilization','0.65',
-        '--enable-sleep-mode','--disable-prefix-caching','--mm-processor-cache-gb','0',
+        '--enable-sleep-mode', '--enable-prefix-caching' if compact else '--disable-prefix-caching',
+        *(['--structured-outputs-config','{"backend":"xgrammar","disable_any_whitespace":true}'] if compact else []),
+        '--mm-processor-cache-gb','0',
         '--limit-mm-per-prompt','{"image":1,"video":0}',
         '--mm-processor-kwargs','{"max_pixels":1048576}',
         '--disable-log-requests'],env={**os.environ,'VLLM_SERVER_DEV_MODE':'1'})

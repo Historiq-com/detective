@@ -24,3 +24,20 @@ def test_qwen_034_cli_enables_controls_only_on_loopback_child(monkeypatch,tmp_pa
     assert '--no-enable-prefix-caching' not in args
     assert observed['env']['VLLM_SERVER_DEV_MODE']=='1'
     assert 'VLLM_SERVER_DEV_MODE' not in os.environ
+
+
+def test_compact_turn_profile_reuses_constrained_whitespace_and_prefix_configuration(monkeypatch,tmp_path):
+    revision='b'*40;(tmp_path/'REVISION').write_text(revision)
+    for key,value in dict(VISUAL_SHARED_ENABLED='true',VISUAL_SHARED_VALIDATED='true',VISUAL_MODEL_REVISION=revision,
+        VISUAL_MODEL_PATH=str(tmp_path),VISUAL_PROFILE='compact-batched-v1',VISUAL_MAX_BATCH_SIZE='8').items():monkeypatch.setenv(key,value)
+    observed={}
+    class Captured(Exception):pass
+    def launch(command,**kwargs):observed['args']=command;raise Captured()
+    monkeypatch.setattr(visual_entrypoint.subprocess,'Popen',launch)
+    with pytest.raises(Captured):visual_entrypoint.main()
+    args=observed['args']
+    assert '--enable-prefix-caching' in args
+    assert args[args.index('--max-num-seqs')+1]=='8'
+    assert args[args.index('--gpu-memory-utilization')+1]=='0.65'
+    import json
+    assert json.loads(args[args.index('--structured-outputs-config')+1])=={'backend':'xgrammar','disable_any_whitespace':True}

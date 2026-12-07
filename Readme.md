@@ -71,13 +71,23 @@ and starts the local companion asleep. `visual_entrypoint.py` supervises both ch
 processes and propagates termination. No third GPU or public phase-control endpoint
 is introduced.
 
-The same service lock covers every SAM and Qwen turn: unload SAM, wake local Qwen,
-validate a complete structured response, sleep Qwen, then allow SAM to reload.
-Unknown phase requires a confirmed sleep before SAM. Keep the service private with
-GCP IAM; all Hatchet callers must also use the shared physical admission key.
+The same service lock covers every SAM and Qwen turn: park the loaded SAM weights
+on CPU, wake local Qwen, drain bounded native requests, sleep Qwen, then restore
+SAM to GPU. Weights are loaded once; image features remain request-local. Unknown
+phase requires a confirmed sleep before SAM. Keep the service private with GCP IAM;
+all Hatchet callers must also use the shared physical admission key.
 
-This candidate is **not L4 validated**. The reduced KV/cache settings and sleep/host
-RAM behavior require exact-container tests, model semantic gates, SAM parity and
-sustained economics before enabling either flag. It deliberately does not adopt the
-standalone optimized memory profile alongside SAM. Existing Gemini/SAM fallback
-remains the default. No GPU image was built or deployed as part of local validation.
+`/visual-batch` accepts up to `VISUAL_MAX_BATCH_SIZE` (eight by default, at most 32)
+and 32 MiB combined image bytes. Each member has its own pinned schema and output
+cap. Results preserve successful siblings and explicit retryability/usage for failed
+members. The one physical lock spans all requests and their phase transitions;
+this does not increase global GPU admission or enable SAM prompt/image batching.
+`VISUAL_PROFILE=compact-batched-v1` restores constrained whitespace and enables
+prefix caching with the measured compact prompt. Sequence capacity is eight and
+Qwen memory remains .65 so it can share the instance with SAM.
+
+The original eight-source pilot validated memory coexistence but missed costs;
+this compact batched revision still needs exact-container confirmation, semantic
+review, SAM parity, sustained economics and live scheduling traces. Release flags
+remain disabled by default. An isolated paid benchmark is not a deployed service
+or production rollout. Legacy single-request contracts remain supported.

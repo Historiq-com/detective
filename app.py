@@ -592,3 +592,33 @@ async def visual(image: UploadFile = File(...), payload: str = Form(...)):
     except Exception:
         logger.error('Visual runtime failed; model phase requires reconciliation')
         return JSONResponse({'error':'Visual runtime unavailable'},status_code=503)
+
+
+def _visual_batch_serialized(items):
+    with _gpu_inference_lock:
+        return _visual_runtime.analyze_batch(items, unload_sam=_unload_sam_for_visual)
+
+
+@app.post('/visual-batch')
+async def visual_batch(images: List[UploadFile] = File(...), payload: str = Form(...)):
+    if not _visual_runtime.enabled:
+        return JSONResponse({'error': 'Visual candidate is disabled'}, status_code=503)
+    try:
+        parsed = json.loads(payload)
+        requests_ = parsed['requests']
+        if not 1 <= len(images) == len(requests_) <= _visual_runtime.max_batch_size:
+            raise ValueError('Invalid visual batch')
+        items = []; total = 0
+        for image, request in zip(images, requests_):
+            data = await image.read(MAX_IMAGE_BYTES + 1)
+            total += len(data)
+            if len(data) > MAX_IMAGE_BYTES or total > 32 * 1024 * 1024:
+                return JSONResponse({'error': 'Visual batch exceeds input limit'}, status_code=413)
+            _visual_runtime.validate(request)
+            items.append((data, image.content_type or 'image/jpeg', request))
+        return await asyncio.to_thread(_visual_batch_serialized, items)
+    except (ValueError, KeyError, TypeError):
+        return JSONResponse({'error': 'Invalid visual batch'}, status_code=422)
+    except Exception:
+        logger.error('Visual batch failed; model phase requires reconciliation')
+        return JSONResponse({'error': 'Visual runtime unavailable'}, status_code=503)
