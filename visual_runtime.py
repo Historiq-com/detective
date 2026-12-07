@@ -72,7 +72,7 @@ class VisualRuntime:
         data, mime, payload = item
         prompt = payload['prompt']
         image = dict(type='image_url', image_url=dict(url='data:' + mime + ';base64,' + base64.b64encode(data).decode()))
-        if payload.get('prompt_version') in {'auto-visual-v3', 'auto-visual-v4', 'auto-visual-v5'}:
+        if payload.get('prompt_version') in {'auto-visual-v3', 'auto-visual-v4', 'auto-visual-v5', 'auto-visual-v6'}:
             messages = [dict(role='system', content=prompt), dict(role='user', content=[image,
                 dict(type='text', text='Analyze visible image evidence only.')])]
         else:

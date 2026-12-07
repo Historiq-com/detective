@@ -123,3 +123,13 @@ def test_carrier_first_candidate_keeps_compact_template_without_changing_limits(
     request=runtime.session.post.call_args.kwargs['json']
     assert request['messages'][0]=={'role':'system','content':'carrier first'}
     assert request['max_tokens']==2048 and request['presence_penalty']==1.5
+
+
+def test_simple_crop_keeps_compact_system_template_and_token_limit(runtime):
+    payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='simple crop',
+        schema={'type':'object'},max_tokens=256,prompt_version='auto-visual-v6')
+    runtime.infer((b'image','image/png',payload))
+    request=runtime.session.post.call_args.kwargs['json']
+    assert request['messages'][0]=={'role':'system','content':'simple crop'}
+    assert request['max_tokens']==256
+    assert request['chat_template_kwargs']=={'enable_thinking':False}
