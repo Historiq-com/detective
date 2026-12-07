@@ -114,3 +114,12 @@ def test_primary_item_prompt_preserves_compact_system_message_and_sampling(runti
     assert request['messages'][0] == {'role':'system','content':'primary item'}
     assert request['max_tokens'] == 256
     assert request['chat_template_kwargs'] == {'enable_thinking':False}
+
+
+def test_carrier_first_candidate_keeps_compact_template_without_changing_limits(runtime):
+    payload=dict(model=runtime.model,model_revision=runtime.revision,prompt='carrier first',
+        schema={'type':'object'},max_tokens=2048,prompt_version='auto-visual-v5')
+    runtime.infer((b'image','image/png',payload))
+    request=runtime.session.post.call_args.kwargs['json']
+    assert request['messages'][0]=={'role':'system','content':'carrier first'}
+    assert request['max_tokens']==2048 and request['presence_penalty']==1.5
