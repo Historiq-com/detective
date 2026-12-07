@@ -22,10 +22,10 @@ def main():
         '--served-model-name',os.getenv('VISUAL_MODEL_ID','Qwen/Qwen3.5-2B'),
         '--dtype','bfloat16','--max-model-len','8192','--max-num-seqs','8',
         '--max-num-batched-tokens','8192','--gpu-memory-utilization','0.65',
-        '--enable-sleep-mode','--no-enable-prefix-caching','--mm-processor-cache-gb','0',
+        '--enable-sleep-mode','--disable-prefix-caching','--mm-processor-cache-gb','0',
         '--limit-mm-per-prompt','{"image":1,"video":0}',
         '--mm-processor-kwargs','{"max_pixels":1048576}',
-        '--disable-log-requests'])
+        '--disable-log-requests'],env={**os.environ,'VLLM_SERVER_DEV_MODE':'1'})
     children=[engine]
     def stop(*_):
         for child in children:
