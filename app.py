@@ -3,6 +3,7 @@ import os, io, json, base64, logging, threading
 import asyncio
 import time
 from sam_inference import infer_prompts
+from visual_runtime import VisualRuntime
 from segment_contract import Item, parse_single_category, parse_categories
 from model_artifacts import load_manifest, ensure_artifacts
 from mask_transfer import ENCODING as PACKED_MASK_ENCODING, pack_mask
@@ -46,6 +47,7 @@ MAX_SEGMENT_OBJECTS = int(os.getenv("MAX_SEGMENT_OBJECTS", "128"))
 MAX_IMAGE_BYTES = 50 * 1024 * 1024  # 50MB
 SAM3_REUSE_IMAGE_EMBEDDINGS = os.getenv("SAM3_REUSE_IMAGE_EMBEDDINGS", "false").lower() == "true"
 _gpu_inference_lock = threading.Lock()
+_visual_runtime = VisualRuntime()
 
 @dataclass
 class Instance:
@@ -361,6 +363,7 @@ def _sam3_segment(
 def _segment_serialized(image, items, **kwargs):
     # Offloading must not increase simultaneous GPU inference in this process.
     with _gpu_inference_lock:
+        _visual_runtime.sam_turn()
         return _sam3_segment(image, items, **kwargs)
 
 
@@ -555,3 +558,40 @@ async def segment(
             {"error": f"Internal server error: {str(e)}"},
             status_code=500,
         )
+
+
+def _unload_sam_for_visual():
+    # Caller owns the one physical GPU lock; legacy /predict and /segment use it.
+    app.state.sam3_model = None
+    app.state.sam3_processor = None
+    app.state.sam3_ready = False
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
+def _visual_serialized(data, mime, payload):
+    with _gpu_inference_lock:
+        return _visual_runtime.analyze(data, mime, payload, unload_sam=_unload_sam_for_visual)
+
+
+@app.post('/visual')
+async def visual(image: UploadFile = File(...), payload: str = Form(...)):
+    # The hosting service remains IAM-authenticated. No public phase controls.
+    if not _visual_runtime.enabled:
+        return JSONResponse({'error':'Visual candidate is disabled'},status_code=503)
+    data=await image.read(MAX_IMAGE_BYTES+1)
+    if len(data)>MAX_IMAGE_BYTES:
+        return JSONResponse({'error':'Image too large'},status_code=413)
+    try:
+        parsed=json.loads(payload)
+        if not isinstance(parsed,dict):raise ValueError('Invalid request')
+        result=await asyncio.to_thread(_visual_serialized,data,image.content_type or 'image/jpeg',parsed)
+        return result
+    except (ValueError,KeyError):
+        return JSONResponse({'error':'Invalid visual request or incomplete response'},status_code=422)
+    except Exception:
+        logger.error('Visual runtime failed; model phase requires reconciliation')
+        return JSONResponse({'error':'Visual runtime unavailable'},status_code=503)

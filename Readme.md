@@ -61,3 +61,23 @@ The shared Detective service remains a single scarce allocation. Staging and pro
 `model-artifacts.json` pins the required Hugging Face model/processor/tokenizer files by size and SHA-256. Local and downloaded files must match; partial directories and alternate `sam3.pt` checkpoints cannot satisfy loading. `SAM3_ARTIFACT_MANIFEST` can select an explicitly reviewed replacement manifest. Runtime downloads use GCS generation preconditions, temporary files, integrity checks and atomic rename. Docker/Cloud Build include only the required files, excluding the duplicate alternate checkpoint and download caches. Keep the license with the artifacts. Regenerate/review the manifest deliberately when changing weights.
 
 `/healthz` remains process liveness. `/readyz` returns 503 until lazy SAM loading succeeds and 200 afterward; polling it does not initiate loading. Do not configure it as a startup probe without also arranging explicit model preload. `SAM_PERF` records artifact/model load time; readiness time alone does not measure request-triggered cold latency.
+
+## Shared visual candidate for Auto v2
+
+The default image and `/segment` retain sequential SAM inference. `/visual` is
+unavailable unless `VISUAL_SHARED_ENABLED` and `VISUAL_SHARED_VALIDATED` are explicitly
+true. `Dockerfile.visual` isolates the vLLM 0.34 runtime from SAM Transformers 5.0.0
+and starts the local companion asleep. `visual_entrypoint.py` supervises both child
+processes and propagates termination. No third GPU or public phase-control endpoint
+is introduced.
+
+The same service lock covers every SAM and Qwen turn: unload SAM, wake local Qwen,
+validate a complete structured response, sleep Qwen, then allow SAM to reload.
+Unknown phase requires a confirmed sleep before SAM. Keep the service private with
+GCP IAM; all Hatchet callers must also use the shared physical admission key.
+
+This candidate is **not L4 validated**. The reduced KV/cache settings and sleep/host
+RAM behavior require exact-container tests, model semantic gates, SAM parity and
+sustained economics before enabling either flag. It deliberately does not adopt the
+standalone optimized memory profile alongside SAM. Existing Gemini/SAM fallback
+remains the default. No GPU image was built or deployed as part of local validation.

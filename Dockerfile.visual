@@ -1,0 +1,17 @@
+# Candidate only: exact-image L4 memory/quality/load gates must pass before use.
+FROM vllm/vllm-openai:v0.34.0
+ARG VISUAL_MODEL_REVISION=15852e8c16360a2fea060d615a32b45270f8a8fc
+ENV PYTHONUNBUFFERED=1 PORT=8080 \
+    VISUAL_SHARED_ENABLED=false VISUAL_SHARED_VALIDATED=false \
+    VISUAL_MODEL_ID=Qwen/Qwen3.5-2B VISUAL_MODEL_PATH=/opt/models/qwen \
+    VISUAL_MODEL_REVISION=${VISUAL_MODEL_REVISION} \
+    SAM3_LOCAL_PATH=/app/sam3 SAM3_REUSE_IMAGE_EMBEDDINGS=true
+WORKDIR /app
+ENTRYPOINT []
+COPY requirements.txt /app/requirements.txt
+# Keep SAM Transformers 5.0.0 separate from vLLM's Transformers dependencies.
+RUN python3 -m pip install --no-cache-dir uv==0.9.17 && uv venv /opt/sam && uv pip install --python /opt/sam/bin/python -r requirements.txt
+RUN python3 -c 'import os,re; from huggingface_hub import snapshot_download; r=os.environ["VISUAL_MODEL_REVISION"]; assert re.fullmatch("[0-9a-f]{40}",r); snapshot_download("Qwen/Qwen3.5-2B",revision=r,local_dir="/opt/models/qwen",ignore_patterns=["*.md","*.png","*.jpg"]); open("/opt/models/qwen/REVISION","w").write(r)'
+COPY sam3/ /app/sam3/
+COPY app.py sam_inference.py visual_runtime.py visual_entrypoint.py model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py /app/
+CMD ["python3", "/app/visual_entrypoint.py"]

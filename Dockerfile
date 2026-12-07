@@ -29,7 +29,7 @@ COPY sam3/config.json sam3/model.safetensors sam3/processor_config.json sam3/spe
 
 # Copy application code (changes most frequently, smallest layer)
 COPY app.py /app/app.py
-COPY sam_inference.py /app/sam_inference.py
+COPY sam_inference.py visual_runtime.py /app/
 COPY model_artifacts.py model-artifacts.json segment_contract.py mask_transfer.py /app/
 
 EXPOSE 8080

@@ -1,0 +1,56 @@
+"""Run the isolated vLLM companion and pinned SAM interpreter in one L4 service."""
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+def main():
+    if os.getenv('VISUAL_SHARED_ENABLED')!='true' or os.getenv('VISUAL_SHARED_VALIDATED')!='true':
+        raise SystemExit('Shared visual profile requires explicit release gates')
+    revision=os.environ['VISUAL_MODEL_REVISION']
+    if len(revision)!=40 or any(c not in '0123456789abcdef' for c in revision):
+        raise SystemExit('Pin an immutable visual model revision')
+    model_path=Path(os.getenv('VISUAL_MODEL_PATH','/opt/models/qwen'))
+    if (model_path/'REVISION').read_text().strip()!=revision:
+        raise SystemExit('Baked visual weights do not match requested revision')
+    engine=subprocess.Popen([sys.executable,'-m','vllm.entrypoints.openai.api_server',
+        '--host','127.0.0.1','--port','8000','--model',os.getenv('VISUAL_MODEL_PATH','/opt/models/qwen'),
+        '--served-model-name',os.getenv('VISUAL_MODEL_ID','Qwen/Qwen3.5-2B'),
+        '--dtype','bfloat16','--max-model-len','8192','--max-num-seqs','8',
+        '--max-num-batched-tokens','8192','--gpu-memory-utilization','0.65',
+        '--enable-sleep-mode','--no-enable-prefix-caching','--mm-processor-cache-gb','0',
+        '--limit-mm-per-prompt','{"image":1,"video":0}',
+        '--mm-processor-kwargs','{"max_pixels":1048576}',
+        '--disable-log-requests'])
+    children=[engine]
+    def stop(*_):
+        for child in children:
+            if child.poll() is None:child.terminate()
+    signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
+    try:
+        deadline=time.monotonic()+600
+        while time.monotonic()<deadline:
+            if engine.poll() is not None:raise RuntimeError('Visual engine exited during startup')
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2):break
+            except OSError:time.sleep(.5)
+        else:raise RuntimeError('Visual engine startup deadline exceeded')
+        request=urllib.request.Request('http://127.0.0.1:8000/sleep?level=1',method='POST')
+        with urllib.request.urlopen(request,timeout=180):pass
+        service=subprocess.Popen(['/opt/sam/bin/python','-m','uvicorn','app:app','--host','0.0.0.0',
+                                  '--port',os.getenv('PORT','8080'),'--workers','1'])
+        children.append(service)
+        while all(child.poll() is None for child in children):time.sleep(.5)
+        return next((child.returncode for child in children if child.returncode),0)
+    finally:
+        stop()
+        for child in children:
+            try:child.wait(timeout=20)
+            except subprocess.TimeoutExpired:child.kill();child.wait()
+
+
+if __name__=='__main__':sys.exit(main())
