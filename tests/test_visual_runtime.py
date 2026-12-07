@@ -104,3 +104,13 @@ def test_partial_batch_failure_retains_usage_and_successful_siblings(runtime):
 def test_invalid_batch_never_wakes_gpu(runtime):
     with pytest.raises(ValueError):runtime.analyze_batch([],unload_sam=lambda:pytest.fail('GPU touched'))
     runtime.session.post.assert_not_called()
+
+
+def test_primary_item_prompt_preserves_compact_system_message_and_sampling(runtime):
+    payload=dict(model=runtime.model, model_revision=runtime.revision, prompt='primary item',
+        schema={'type':'object'}, max_tokens=256, prompt_version='auto-visual-v4')
+    runtime.infer((b'image','image/png',payload))
+    request=runtime.session.post.call_args.kwargs['json']
+    assert request['messages'][0] == {'role':'system','content':'primary item'}
+    assert request['max_tokens'] == 256
+    assert request['chat_template_kwargs'] == {'enable_thinking':False}
